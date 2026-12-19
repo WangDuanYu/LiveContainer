@@ -1,0 +1,178 @@
+name: Xcode - Build
+
+on: 
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs: 
+      release__nightly:
+        description: Create a nightly release
+        type: boolean
+        required: false
+
+jobs:
+  build:
+    name: Build using xcodebuild command
+    runs-on: macos-26-intel
+    env:
+      scheme: LiveContainer
+      archive_path: archive
+    outputs:
+      scheme: ${{ steps.scheme.outputs.scheme }}
+      archive_path: ${{ env.archive_path }}
+      artifact: ${{ env.scheme }}.ipa
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Set Scheme
+        id: scheme
+        run: |
+          if [ $scheme = default ]
+          then
+            scheme_list=$(xcodebuild -list -json | tr -d "\n")
+            scheme=$(echo $scheme_list | ruby -e "require 'json'; puts JSON.parse(STDIN.gets)['project']['targets'][0]")
+            echo Using default scheme: $scheme
+          else
+            echo Using configured scheme: $scheme
+          fi
+          echo "scheme=$scheme" >> $GITHUB_OUTPUT
+      - name: Set filetype_parameter
+        id: filetype_parameter
+        run: |
+          filetype_parameter=`ls -A | grep -i \\.xcworkspace\$ && echo workspace || echo project`
+          echo "filetype_parameter=$filetype_parameter" >> $GITHUB_OUTPUT
+      - name: Set file_to_build
+        id: file_to_build
+        run: |
+          file_to_build=`ls -A | grep -i \\.xcworkspace\$ || ls -A | grep -i \\.xcodeproj\$`
+          file_to_build=`echo $file_to_build | awk '{$1=$1;print}'`
+          echo "file_to_build=$file_to_build" >> $GITHUB_OUTPUT
+      - name: Setup Go (for sing-box Libbox build)
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build Libbox.xcframework (for sing-box VPN core)
+        run: |
+          cd SingBoxGo
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          gomobile init
+          go get -tool golang.org/x/mobile/cmd/gobind
+          go mod tidy
+          mkdir -p ../Vendor
+          # 只编真机 arm64：-target ios 会自动加 iossimulator 切片，
+          # 本工程只编真机包，模拟器切片用不上。
+          gomobile bind -ldflags "-s -w" -target ios/arm64 -tags "with_quic,with_utls" -o ../Vendor/Libbox.xcframework ./libbox  # 去符号+Dwarf：给包瘦身（行为不变）
+          ls -lh ../Vendor/Libbox.xcframework/ios-arm64/Libbox.framework/Libbox
+          ls ../Vendor/Libbox.xcframework
+      - name: Archive
+        env:
+          scheme: ${{ steps.scheme.outputs.scheme }}
+          filetype_parameter: ${{ steps.filetype_parameter.outputs.filetype_parameter }}
+          file_to_build: ${{ steps.file_to_build.outputs.file_to_build }}
+        run: |
+          xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -"$filetype_parameter" "$file_to_build" -sdk iphoneos -arch arm64 -configuration Release 2>&1 | tee archive-raw.log | xcpretty
+          code=${PIPESTATUS[0]}
+          if [ $code -ne 0 ]; then
+            echo "=== RAW LINK ERRORS (undefined symbols) ==="
+            grep -A 30 "Undefined symbols" archive-raw.log | head -60
+            echo "=== RAW ERRORS ==="
+            grep "error:" archive-raw.log | head -30
+          fi
+          exit $code
+      - name: Build bundled keepalive tweak
+        run: |
+          clang -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) \
+            -mios-version-min=14.0 -fobjc-arc -dynamiclib \
+            -framework UIKit -framework Foundation -framework AVFoundation \
+            -o CZFKeepAlive.dylib BundledTweaks/CZFKeepAlive.m
+          cp CZFKeepAlive.dylib "$archive_path.xcarchive/Products/Applications/LiveContainer.app/CZFKeepAlive.dylib"
+          ls -la "$archive_path.xcarchive/Products/Applications/LiveContainer.app/CZFKeepAlive.dylib"
+          clang -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) \
+            -mios-version-min=14.0 -fobjc-arc -dynamiclib \
+            -framework Foundation -framework Security \
+            -o CZFKeychainBridge.dylib BundledTweaks/CZFKeychainBridge.m
+          cp CZFKeychainBridge.dylib "$archive_path.xcarchive/Products/Applications/LiveContainer.app/CZFKeychainBridge.dylib"
+          ls -la "$archive_path.xcarchive/Products/Applications/LiveContainer.app/CZFKeychainBridge.dylib"
+          clang -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) \
+            -mios-version-min=14.0 -fobjc-arc -dynamiclib \
+            -framework Foundation \
+            -I litehook/src -I litehook/external/include \
+            -o CZFProxy.dylib BundledTweaks/CZFProxy.m litehook/src/litehook.c
+          cp CZFProxy.dylib "$archive_path.xcarchive/Products/Applications/LiveContainer.app/CZFProxy.dylib"
+          ls -la "$archive_path.xcarchive/Products/Applications/LiveContainer.app/CZFProxy.dylib"
+      - name: Tar Build Artifact
+        run: tar -cvf "$archive_path.xcarchive.tar" "$archive_path.xcarchive"
+      - name: Upload a Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.archive_path }}.xcarchive.tar
+          path: ${{ env.archive_path }}.xcarchive.tar
+      - name: Create IPA
+        run: |
+          sh .github/build_github.sh
+
+      - name: Upload a Build Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.scheme }}.ipa
+          path: ${{ env.scheme }}.ipa
+      
+
+  release__nightly:
+    name: Nightly Release
+    permissions:
+      contents: write
+    if: inputs.release__nightly || github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    needs: [build]
+    concurrency:
+      group: release__nightly
+      cancel-in-progress: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+      - name: Download a Build Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+      - name: Get Commit Info
+        id: commit_info
+        run: |
+          COMMIT_SHA=$(git rev-parse HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          echo "COMMIT_SHA=$COMMIT_SHA" >> $GITHUB_ENV
+          echo "COMMIT_MSG=$COMMIT_MSG" >> $GITHUB_ENV
+      - name: Get Version
+        run: |
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" LiveContainer/Info.plist 2>/dev/null || grep -A1 CFBundleShortVersionString LiveContainer/Info.plist | grep -o '[0-9][0-9.]*' | head -1)
+          echo "APP_VERSION=$APP_VERSION" >> $GITHUB_ENV
+      - name: Update AltStore source
+        id: update_source
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NIGHTLY_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          commit_sha: ${{ env.COMMIT_SHA }}
+          commit_msg: ${{ env.COMMIT_MSG }}
+        run: |
+          python .github/update_json.py
+      - name: Nightly Release
+        uses: andelf/nightly-release@5834076edc55cc05975561c9722043f072ac5c26
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with: 
+          tag_name: update
+          body: |
+            **Commit:** [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
+            **Version:** ${{ env.APP_VERSION }}
+            **Message:** ${{ github.event.head_commit.message }}
+            
+            This is an update release [created automatically with GitHub Actions workflow](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}).
+          files: |
+            ${{ needs.build.outputs.artifact }}
+            .github/apps_nightly.json
